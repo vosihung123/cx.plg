@@ -2010,6 +2010,111 @@ function mapHidden() { if (!MAP_HIDDEN) MAP_HIDDEN = loadSet('plg_map_hidden'); 
 function isMapLayerRemoved(k) { return mapDel().has(k) || mapPermDel().has(k); }
 function isMapLayerPanelHidden() { try { return localStorage.getItem('plg_map_panel_hidden') !== '0'; } catch (e) { return true; } }
 function setMapLayerPanelHidden(hidden) { try { localStorage.setItem('plg_map_panel_hidden', hidden ? '1' : '0'); } catch (e) {} }
+// --- LỚP BẢN ĐỒ TỪ FILE KML (lưu trên máy này trong localStorage) ---
+var KML_STORE_KEY = 'plg_kml_layers_v1';
+var KML_COLORS = ['#e11d48', '#2563eb', '#9333ea', '#0d9488', '#ea580c', '#4f46e5', '#16a34a', '#be185d'];
+function loadKmlLayers() {
+    try {
+        const arr = JSON.parse(localStorage.getItem(KML_STORE_KEY) || '[]');
+        return Array.isArray(arr) ? arr : [];
+    } catch (e) { return []; }
+}
+function saveKmlLayers(layers) {
+    localStorage.setItem(KML_STORE_KEY, JSON.stringify(layers));
+}
+function kmlColorToHex(c) {
+    // KML color format is aabbggrr
+    const s = String(c || '').trim().replace(/^#/, '');
+    if (!/^[0-9a-fA-F]{8}$/.test(s)) return '';
+    return '#' + s.slice(6, 8) + s.slice(4, 6) + s.slice(2, 4);
+}
+function parseKmlCoords(raw) {
+    return String(raw || '').trim().split(/\s+/).map(tok => {
+        const parts = tok.split(',').map(Number);
+        if (parts.length < 2 || Number.isNaN(parts[0]) || Number.isNaN(parts[1])) return null;
+        return [parts[1], parts[0]]; // [lat, lng]
+    }).filter(Boolean);
+}
+function parseKmlText(xmlText, fallbackName) {
+    const doc = new DOMParser().parseFromString(xmlText, 'text/xml');
+    if (doc.querySelector('parsererror')) throw new Error('File KML không hợp lệ hoặc bị lỗi định dạng XML.');
+    const docName = (doc.querySelector('Document > name, Folder > name')?.textContent || '').trim();
+    const layerName = fallbackName || docName || 'Lớp KML';
+    const styles = {};
+    doc.querySelectorAll('Style').forEach(st => {
+        const id = st.getAttribute('id');
+        if (!id) return;
+        const c = st.querySelector('LineStyle > color, PolyStyle > color, IconStyle > color')?.textContent;
+        const hex = kmlColorToHex(c);
+        if (hex) styles['#' + id] = hex;
+    });
+    const styleMaps = {};
+    doc.querySelectorAll('StyleMap').forEach(sm => {
+        const id = sm.getAttribute('id');
+        if (!id) return;
+        const norm = Array.from(sm.querySelectorAll('Pair')).find(p => p.querySelector('key')?.textContent?.trim() === 'normal');
+        const url = norm?.querySelector('styleUrl')?.textContent?.trim();
+        if (url && styles[url]) styleMaps['#' + id] = styles[url];
+    });
+    const resolveColor = (pm, def) => {
+        const inline = kmlColorToHex(pm.querySelector('Style LineStyle > color, Style PolyStyle > color, Style IconStyle > color')?.textContent);
+        if (inline) return inline;
+        const url = pm.querySelector('styleUrl')?.textContent?.trim();
+        return (url && (styles[url] || styleMaps[url])) || def;
+    };
+    const defaultColor = KML_COLORS[loadKmlLayers().length % KML_COLORS.length];
+    const features = [];
+    const extractGeom = (node, name, desc, color) => {
+        if (!node) return;
+        const tag = node.localName;
+        if (tag === 'Point') {
+            const pts = parseKmlCoords(node.querySelector('coordinates')?.textContent);
+            if (pts.length) features.push({ type: 'Point', name, desc, color, coords: pts[0] });
+        } else if (tag === 'LineString') {
+            const pts = parseKmlCoords(node.querySelector('coordinates')?.textContent);
+            if (pts.length >= 2) features.push({ type: 'LineString', name, desc, color, coords: pts });
+        } else if (tag === 'Polygon') {
+            const outer = parseKmlCoords(node.querySelector('outerBoundaryIs LinearRing > coordinates')?.textContent);
+            if (outer.length >= 3) {
+                const holes = Array.from(node.querySelectorAll('innerBoundaryIs LinearRing > coordinates')).map(c => parseKmlCoords(c.textContent)).filter(r => r.length >= 3);
+                features.push({ type: 'Polygon', name, desc, color, coords: [outer, ...holes] });
+            }
+        } else if (tag === 'MultiGeometry') {
+            Array.from(node.children).forEach(ch => extractGeom(ch, name, desc, color));
+        }
+    };
+    doc.querySelectorAll('Placemark').forEach(pm => {
+        const name = (pm.querySelector('name')?.textContent || '').trim() || layerName;
+        const desc = (pm.querySelector('description')?.textContent || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+        const color = resolveColor(pm, defaultColor);
+        Array.from(pm.children).forEach(ch => {
+            if (['Point', 'LineString', 'Polygon', 'MultiGeometry'].includes(ch.localName)) extractGeom(ch, name, desc, color);
+        });
+    });
+    if (!features.length) throw new Error('Không tìm thấy điểm, tuyến hay vùng nào trong file KML.');
+    return {
+        id: 'kml_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+        name: layerName,
+        color: defaultColor,
+        features,
+        createdAt: new Date().toISOString()
+    };
+}
+function kmlBoundsPoints(layer) {
+    const pts = [];
+    layer.features.forEach(f => {
+        if (f.type === 'Point') pts.push(f.coords);
+        else if (f.type === 'LineString') pts.push(...f.coords);
+        else if (f.type === 'Polygon') f.coords.forEach(r => pts.push(...r));
+    });
+    return pts;
+}
+function kmlSummary(layer) {
+    const p = layer.features.filter(f => f.type === 'Point').length;
+    const l = layer.features.filter(f => f.type === 'LineString').length;
+    const g = layer.features.filter(f => f.type === 'Polygon').length;
+    return [p ? `${p} điểm` : '', l ? `${l} tuyến` : '', g ? `${g} vùng` : ''].filter(Boolean).join(', ');
+}
 function purgeLayerData(key) {
     if (key === 'p:XR') {
         Object.keys(window.TREES).forEach(n => delete window.TREES[n]);
@@ -2031,6 +2136,9 @@ function purgeLayerData(key) {
         delete APEC[key.slice(2)];
     } else if (key.startsWith('m:')) {
         delete MSB[key.slice(2)];
+    } else if (key.startsWith('k:')) {
+        const kid = key.slice(2);
+        try { saveKmlLayers(loadKmlLayers().filter(x => x.id !== kid)); } catch (e) {}
     }
 }
 function applyMapPermDeletions() {
@@ -2066,7 +2174,7 @@ function delBar(el) {
     hideAllBtn.textContent = 'Ẩn tất cả lớp';
     hideAllBtn.style.cssText = 'padding:6px 12px;border-radius:8px;background:#fff;color:#0f172a;border:1px solid #cbd5e1;font-weight:600';
     hideAllBtn.onclick = () => {
-        ['p:XR', 'p:Z3', 'p:APEC', 'p:MSB'].forEach(k => { if (!perm.has(k) && !del.has(k)) hid.add(k); });
+        ['p:XR', 'p:Z3', 'p:APEC', 'p:MSB', ...loadKmlLayers().map(l => 'k:' + l.id)].forEach(k => { if (!perm.has(k) && !del.has(k)) hid.add(k); });
         saveSet('plg_map_hidden', hid);
         reloadMap();
     };
@@ -2079,7 +2187,50 @@ function delBar(el) {
         saveSet('plg_map_hidden', hid);
         reloadMap();
     };
-    quick.append(togglePanelBtn, hideAllBtn, showAllBtn);
+    const kmlInput = document.createElement('input');
+    kmlInput.type = 'file';
+    kmlInput.id = 'kmlFileInput';
+    kmlInput.accept = '.kml,application/vnd.google-earth.kml+xml,text/xml';
+    kmlInput.multiple = true;
+    kmlInput.style.display = 'none';
+    const kmlBtn = document.createElement('button');
+    kmlBtn.type = 'button';
+    kmlBtn.id = 'kmlUploadBtn';
+    kmlBtn.textContent = 'Tải file KML';
+    kmlBtn.style.cssText = 'padding:6px 12px;border-radius:8px;background:#2563eb;color:#fff;font-weight:600';
+    kmlBtn.onclick = () => kmlInput.click();
+    kmlInput.onchange = async () => {
+        const files = Array.from(kmlInput.files || []);
+        kmlInput.value = '';
+        if (!files.length) return;
+        const msgEl = document.getElementById('geoMsg');
+        const layers = loadKmlLayers();
+        const added = [];
+        for (const f of files) {
+            try {
+                const txt = await f.text();
+                const baseName = f.name.replace(/\.kml$/i, '').trim() || 'Lớp KML';
+                const layer = parseKmlText(txt, baseName);
+                layers.push(layer);
+                added.push(layer);
+            } catch (err) {
+                alert(`Lỗi đọc file "${f.name}": ${err.message}`);
+            }
+        }
+        if (!added.length) return;
+        try {
+            saveKmlLayers(layers);
+        } catch (err) {
+            alert('File KML quá lớn vượt bộ nhớ trình duyệt (localStorage). Vui lòng giảm dung lượng file hoặc xóa bớt lớp KML cũ.');
+            return;
+        }
+        window._fitKmlId = added[added.length - 1].id;
+        window.delOpen = true;
+        if (typeof showToast === 'function') showToast(`Đã tải lên ${added.length} lớp KML: ${added.map(l => l.name).join(', ')}`);
+        if (msgEl) msgEl.textContent = `Đã thêm ${added.length} lớp KML.`;
+        reloadMap();
+    };
+    quick.append(togglePanelBtn, kmlBtn, kmlInput, hideAllBtn, showAllBtn);
     el.before(quick);
 
     const box = document.createElement('details');
@@ -2161,6 +2312,14 @@ function delBar(el) {
     if (!isMapLayerRemoved('p:MSB')) {
         Object.entries(MSB).forEach(([n, v]) => row('m:' + n, `${n}: ${v.length}`));
     }
+    const kmlLayers = loadKmlLayers().filter(l => !perm.has('k:' + l.id));
+    if (kmlLayers.length) {
+        const hdr = document.createElement('div');
+        hdr.style.cssText = 'font-weight:600;margin-top:8px;color:#1d4ed8';
+        hdr.textContent = `Lớp KML đã tải lên (${kmlLayers.length})`;
+        box.append(hdr);
+        kmlLayers.forEach(l => row('k:' + l.id, `${l.name} (${kmlSummary(l)})`));
+    }
     if (perm.size > 0) {
         const note = document.createElement('div');
         note.style.cssText = 'margin-top:8px;font-size:12px;color:#64748b;font-style:italic';
@@ -2222,7 +2381,35 @@ async function showTrees() {
             msbLayer.setMap(map); drawMsb();
             if (!isMapLayerRemoved('p:MSB') && !hid.has('p:MSB')) addCheck('Cây Miếu Sân Bay', true, v => msbLayer.setMap(v ? map : null));
             msbBar(el, cb => clickCbs.push(cb), drawMsb);
-            if (!box.isEmpty()) map.fitBounds(box); else { map.setCenter({ lat: 10.1, lng: 104 }); map.setZoom(12); }
+            const kmlVis = loadKmlLayers().filter(l => !isMapLayerRemoved('k:' + l.id) && !hid.has('k:' + l.id));
+            kmlVis.forEach(layer => {
+                const objs = [];
+                layer.features.forEach(f => {
+                    if (f.type === 'Point') {
+                        const m = new google.maps.Marker({ position: { lat: f.coords[0], lng: f.coords[1] }, title: f.name, map, icon: { path: google.maps.SymbolPath.CIRCLE, scale: 5, fillColor: f.color, fillOpacity: 1, strokeColor: '#fff', strokeWeight: 1.2 } });
+                        objs.push(m);
+                        box.extend({ lat: f.coords[0], lng: f.coords[1] });
+                    } else if (f.type === 'LineString') {
+                        const p = new google.maps.Polyline({ path: f.coords.map(([lat, lng]) => ({ lat, lng })), strokeColor: f.color, strokeWeight: 2.5, map });
+                        objs.push(p);
+                        f.coords.forEach(([lat, lng]) => box.extend({ lat, lng }));
+                    } else if (f.type === 'Polygon') {
+                        const g = new google.maps.Polygon({ paths: f.coords.map(r => r.map(([lat, lng]) => ({ lat, lng }))), strokeColor: f.color, strokeWeight: 1.5, fillColor: f.color, fillOpacity: 0.35, map });
+                        objs.push(g);
+                        f.coords[0].forEach(([lat, lng]) => box.extend({ lat, lng }));
+                    }
+                });
+                addCheck(`KML · ${layer.name} (${kmlSummary(layer)})`, true, v => objs.forEach(o => o.setMap(v ? map : null)));
+            });
+            if (window._fitKmlId) {
+                const target = kmlVis.find(l => l.id === window._fitKmlId);
+                window._fitKmlId = null;
+                if (target) {
+                    const kb = new google.maps.LatLngBounds();
+                    kmlBoundsPoints(target).forEach(([lat, lng]) => kb.extend({ lat, lng }));
+                    if (!kb.isEmpty()) map.fitBounds(kb);
+                } else if (!box.isEmpty()) map.fitBounds(box); else { map.setCenter({ lat: 10.1, lng: 104 }); map.setZoom(12); }
+            } else if (!box.isEmpty()) map.fitBounds(box); else { map.setCenter({ lat: 10.1, lng: 104 }); map.setZoom(12); }
         } else {
             if (!el.isConnected || el._leaflet_id) return;
             window._gmLayerPanel = null;
@@ -2269,7 +2456,32 @@ async function showTrees() {
                 return msbPoints(ab).flatMap(([n, color, v]) => { const g = L.layerGroup(v.map(p => L.circleMarker(p, { radius: 4, weight: 1, color: '#111827', fillOpacity: 1, fillColor: color }).bindPopup(n))).addTo(map); msbGrp.push(g); ctl.addOverlay(g, `${n}: ${v.length}`); return v; });
             };
             map.on('click', e => clickCbs.forEach(fn => fn(e.latlng.lat, e.latlng.lng)));
-            const pts = all.concat(draw()).concat(drawMsb()); if (pts.length) map.fitBounds(pts); else map.setView([10.1, 104], 12);
+            const kmlVis = loadKmlLayers().filter(l => !isMapLayerRemoved('k:' + l.id) && !hid.has('k:' + l.id));
+            let kmlFitPts = [];
+            const kmlAllPts = [];
+            kmlVis.forEach(layer => {
+                const g = L.layerGroup();
+                layer.features.forEach(f => {
+                    const popup = `<strong>${escapeHtml(f.name)}</strong>${f.desc ? '<br>' + escapeHtml(f.desc) : ''}`;
+                    if (f.type === 'Point') {
+                        L.circleMarker(f.coords, { radius: 5, weight: 1.2, color: '#fff', fillOpacity: 1, fillColor: f.color }).bindPopup(popup).addTo(g);
+                    } else if (f.type === 'LineString') {
+                        L.polyline(f.coords, { color: f.color, weight: 2.5 }).bindPopup(popup).addTo(g);
+                    } else if (f.type === 'Polygon') {
+                        L.polygon(f.coords, { color: f.color, weight: 1.5, fillColor: f.color, fillOpacity: 0.35 }).bindPopup(popup).addTo(g);
+                    }
+                });
+                g.addTo(map);
+                ctl.addOverlay(g, `KML · ${layer.name} (${kmlSummary(layer)})`);
+                const lp = kmlBoundsPoints(layer);
+                kmlAllPts.push(...lp);
+                if (window._fitKmlId === layer.id) kmlFitPts = lp;
+            });
+            window._fitKmlId = null;
+            const pts = all.concat(draw()).concat(drawMsb()).concat(kmlAllPts);
+            if (kmlFitPts.length) map.fitBounds(kmlFitPts, { padding: [24, 24] });
+            else if (pts.length) map.fitBounds(pts);
+            else map.setView([10.1, 104], 12);
             apecBar(el, cb => clickCbs.push(cb), draw);
             msbBar(el, cb => clickCbs.push(cb), drawMsb);
             if (z3Bounds.length) {
